@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+*.log
+*.bak
+*.key
+*.tmp
+token
+config.json
+status.json
+shops/
+backups/
+.dsh/
+.codebase-memory/
