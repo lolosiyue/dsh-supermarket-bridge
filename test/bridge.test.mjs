@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { brief, guideFor, frequentNames } from '../src/handbook.js';
+import { areas, storage, products } from '../src/market-guide.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -65,6 +67,28 @@ test('long poll returns queued events immediately and waits for new ones', async
   } finally { await server.stop(); }
 });
 
+test('new subscribers skip old events, existing polls resume, identical fresh replies still arrive', async () => {
+  const server = new BridgeServer({ token: TOKEN, port: 0, pollMs: 5000 });
+  const port = await server.start();
+  try {
+    const attach = async () => (await call(port, 'GET', '/poll?live=1&after=0')).json;
+    const empty = await attach();
+    assert.equal(empty.next, 0);
+    assert.deepEqual(empty.events, []);
+    server.push({ type: 'reply', text: '早安' });
+    server.push({ type: 'mood', mood: 75 });
+    const fresh = await attach();
+    assert.equal(fresh.next, 2);
+    assert.deepEqual(fresh.events, []);
+    assert.equal(fresh.stream, empty.stream);
+    server.push({ type: 'reply', text: '早安' });
+    const poll = async (cursor) => (await call(port, 'GET', '/poll?stream=' + cursor.stream + '&after=' + cursor.next)).json;
+    assert.deepEqual((await poll(fresh)).events.map(e => e.seq), [3]);
+    assert.deepEqual((await poll(empty)).events.map(e => e.seq), [1,2,3]);
+    assert.deepEqual((await poll({stream:'old-server',next:2})).events.map(e => e.seq), [1,2,3]);
+  } finally { await server.stop(); }
+});
+
 test('tool calls round-trip through the game and time out safely', async () => {
   const server = new BridgeServer({ token: TOKEN, port: 0, pollMs: 500 });
   const port = await server.start();
@@ -80,6 +104,9 @@ test('tool calls round-trip through the game and time out safely', async () => {
     assert.equal((await call(port, 'POST', '/tool-result', { id: event.id, ok: true })).json.reason, 'unknown-call');
     const slow = await server.callTool('inspect_shop', {}, 100);
     assert.equal(slow.ok, false);
+    const retry = await call(port, 'GET', '/poll?after=0');
+    assert.deepEqual(retry.json.events, [], 'completed and timed-out jobs are never dispatched again');
+    assert.equal(retry.json.next, 2);
   } finally { await server.stop(); }
 });
 
@@ -139,6 +166,16 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
     assert.match(followups[0].content[0].text, /超市遊戲聊天框，誠）幫我補牛奶/);
     assert.equal(contexts.length, 1, 'live board attached once');
     assert.equal(contexts[0].interpolate, false);
+    assert.match(contexts[0].text(), /#48 乳磚/);
+    assert.doesNotMatch(followups[0].content[0].text, /C06|規劃師/);
+    assert.doesNotMatch(contexts[0].text(), /#M29 /);
+    listeners['session/event']({id:'other'}, {type:'user/message',data:{content:'可樂'}});
+    assert.doesNotMatch(contexts[0].text(), /#54 可樂包/);
+    listeners['session/event']({id:'s1'}, {type:'user/message',data:{content:[{type:'text',text:'如何解鎖配方？'}]}});
+    assert.match(contexts[0].text(), /research.*送一件/);
+    assert.doesNotMatch(contexts[0].text(), /#48 乳磚/);
+    listeners['session/event']({id:'s1'}, {type:'user/message',data:{source:{kind:'schedule'},content:'幫我拿一箱牛奶'}});
+    assert.doesNotMatch(contexts[0].text(), /#48 乳磚/);
 
     assert.equal((await req('/event', { text: '店打烊了' })).json.ok, true);
     assert.equal(followups[1].source.kind, 'supermarket-event', 'game events are not human messages');
@@ -149,6 +186,10 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
     await req('/state', { state: { day: 4, open: false } });
     assert.match(contexts[0].text(), /"day":4/);
     assert.match(contexts[0].text(), /自然的繁體中文.*不要用廣東話/, 'live context covers proactive turns');
+    const old = Date.now() + 16000;
+    const pause = t.mock.method(Date, 'now', () => old);
+    try { assert.doesNotMatch(contexts[0].text(), /"day":4/, 'old state not presented as live'); }
+    finally { pause.mock.restore(); }
     const later = Date.now() + 121000;
     const clock = t.mock.method(Date, 'now', () => later);
     try { assert.equal(contexts[0].text(), '', 'language scope expires with the game'); }
@@ -171,14 +212,23 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
     const outside = await tools.get('supermarket_inspect_shop').execute({}, { agent: { session: { id: 'other' } } });
     assert.equal(outside.ok, false);
     const running = tools.get('supermarket_inspect_shop').execute({ query: 'milk' }, { agent });
+    const duplicate = tools.get('supermarket_inspect_shop').execute({ query: 'milk' }, { agent });
     let toolEvent;
     for (let i = 0; i < 20 && !toolEvent; i++) {
       const r = await req('/poll?after=' + polled.json.next, undefined, 'GET');
+      assert.ok(r.json.events.filter(e=>e.type==='tool').length<=1,'identical in-flight reads share one request');
       toolEvent = r.json.events.find((e) => e.type === 'tool');
     }
     assert.equal(toolEvent.name, 'inspect_shop');
     await req('/tool-result', { id: toolEvent.id, ok: true, result: '牛奶剩 2 瓶' });
     assert.deepEqual(await running, { ok: true, text: '牛奶剩 2 瓶' });
+    assert.deepEqual(await duplicate, { ok: true, text: '牛奶剩 2 瓶' });
+    const fresh = tools.get('supermarket_inspect_shop').execute({ query: 'milk' }, { agent });
+    const next = await req('/poll?after=' + polled.json.next, undefined, 'GET');
+    const changed = next.json.events.find(e=>e.type==='tool' && e.id!==toolEvent.id);
+    assert.ok(changed,'no reuse of completed inventory lookup');
+    await req('/tool-result', {id:changed.id,ok:true,result:'剩 1 瓶'});
+    assert.equal((await fresh).text,'剩 1 瓶');
 
     // Permissions: allowed in the bound session, denied elsewhere, other tools untouched.
     const pre = listeners['tools/pre-execute'];
@@ -189,5 +239,52 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
   } finally {
     await dispose();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handbook gives compact, topic-specific help without calling a game or repeating user input', () => {
+  assert.ok(brief.length<500);
+  for(const text of ['早安','辛苦啦','在嗎','現在幾點','這是我隨便寫的文字'])assert.equal(guideFor(text),'');
+  assert.match(guideFor('把手上的這箱放到我指的貨架'), /following.*place_box.*selected/);
+  assert.match(guideFor('有標籤架要怎麼擺'), /清空留標/);
+  assert.match(guideFor('研究機台如何用'), /解鎖通知/);
+  assert.match(guideFor('每天巡店'), /morning_patrol/);
+  assert.match(guideFor('我們一起幾天了'), /days_together/);
+  assert.match(guideFor('F 區有什麼'), /F區 水與飲品（27款）/);
+  assert.match(guideFor('這是私人文字，我要拿一箱牛奶'), /#48 乳磚/);
+  assert.doesNotMatch(guideFor('這是私人文字，我要拿一箱牛奶'), /私人文字/);
+  assert.equal(frequentNames([{product:1},{product:48}]),'#1 瓶装水、#48 乳磚');
+  assert.match(guideFor('我想要可樂'), /#54 可樂包[\s\S]*#58 可樂瓶/);
+  assert.doesNotMatch(guideFor('幫我拿一箱可樂瓶'), /#54 /);
+  assert.match(guideFor('衛生紙'), /#75 [\s\S]*#80 /);
+  assert.match(guideFor('綠茶飲料'), /#230 /);
+  assert.doesNotMatch(guideFor('綠茶飲料'), /#140 /);
+  assert.match(guideFor('瓶裝水放在哪裡'), /F-01.1 倉C01.1 備料I01.3/);
+  assert.match(guideFor('water bottle'), /#1 瓶装水/);
+  assert.match(guideFor('C01.1'), /#1 瓶装水/);
+  assert.match(guideFor('F製-01.1'), /#M29 冰沙/);
+  assert.match(guideFor('M01'), /D04 自製有標籤/);
+  assert.match(guideFor('生產袋 A'), /#333 .*不上架 倉I05.1/);
+  assert.ok(guideFor('C01 E03 F區 倉庫 網購 排班 研究 值班 取貨 報告').length<=1180);
+});
+
+test('all planned products, departments, proposed warehouse locations and slots resolve locally', () => {
+  assert.equal(Object.keys(areas).length,21);
+  assert.equal(Object.keys(storage).length,66);
+  assert.equal(products.length,384);
+  assert.equal(new Set(products.map(row=>row[7])).size,384);
+  assert.equal(products.filter(row=>row[8]).length,40);
+  assert.equal(products.filter(row=>row[6]).length,378);
+  for(const [key,zh,en,zone,section,kind,sale,home,backup] of products){
+    assert.ok(areas[zone] && zh && en && section && kind);
+    assert.equal(!sale,zone==='X');
+    assert.ok(guideFor('#'+key).includes('#'+key+' '+zh+' '),key);
+    assert.ok(guideFor(zh).includes('#'+key+' '+zh+' '),zh);
+    assert.ok(guideFor(en).includes('#'+key+' '+zh+' '),en);
+    for(const addr of [home,backup].filter(Boolean)){
+      const [code,slot]=addr.split('.');
+      assert.ok(storage[code] && +slot>0 && +slot<=10);
+      assert.ok(guideFor(addr).includes('#'+key+' '+zh+' '),addr);
+    }
   }
 });

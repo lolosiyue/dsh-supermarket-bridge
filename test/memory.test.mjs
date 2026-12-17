@@ -7,7 +7,67 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { ShopMemory } from '../src/shop-memory.js';
 
+test('daily habits remain independent, accept day-scoped receipts, and never cross shops', t => {
+  const {store,dir}=fixture(t);
+  const enable=text=>store.query(shop,{action:'enable_habit',text}).habits[text];
+  const first=enable('morning_tidy');
+  enable('shift_alerts');
+  const close=enable('closing_report');
+  assert.deepEqual(enable('morning_tidy'),first);
+  assert.throws(()=>enable('buy_everything'));
+  const received={habit_receipts:{morning_tidy:{id:first.id,day:4},closing_report:{id:close.id,day:3}}};
+  const result=store.update({...body(4),state:{shop_assistant:received}});
+  assert.equal(result.habits.morning_tidy.last_day,4);
+  assert.equal(result.habits.closing_report.last_day,-1);
+  assert.deepEqual(store.update({shop_id:'c'.repeat(24),game_day:4}).habits,{});
+  const restored=new ShopMemory(dir);
+  assert.equal(restored.query(shop,{action:'read'}).habits.morning_tidy.last_day,4);
+  const left=restored.query(shop,{action:'disable_habit',text:'morning_tidy'}).habits;
+  assert.deepEqual(Object.keys(left).sort(),['closing_report','shift_alerts']);
+  assert.notEqual(enable('morning_tidy').id,first.id);
+  assert.equal(store.update({...body(4),state:{shop_assistant:received}}).habits.morning_tidy.last_day,-1);
+});
+
+test('frequent boxes require two distinct pickups and confer no extra affinity',t=>{
+  const {store}=fixture(t);
+  const pickup={id:'box1',kind:'pickup',day:1,product:0};
+  assert.deepEqual(store.update(body(1,[pickup,pickup])).frequent,[]);
+  const result=store.update(body(1,[pickup,{...pickup,id:'box2'},{...pickup,id:'bad',product:-1}]));
+  assert.deepEqual(result.frequent,[{product:0,boxes:2}]);
+  assert.equal(result.affinity,5);
+  for(let day=2;day<9;day++)store.update(body(day));
+  assert.deepEqual(store.query(shop,{action:'read'}).frequent,[]);
+});
+
+test('purchasing suggestions use closed days only and ignore repeated snapshots',t=>{
+  const {store}=fixture(t);
+  const sales=(day,values,open=false)=>store.update({...body(day),state:{game_day:day,hour:22.5,store_open:open,shop_assistant:{sales:values}}});
+  assert.deepEqual(sales(1,[3,2]).sales_average,{});
+  sales(1,[199,20]);
+  assert.deepEqual(sales(2,[6,0],true).sales_average,{0:3,1:2});
+  sales(2,[5,0]);
+  assert.deepEqual(sales(3,[2,4]).sales_average,{0:4,1:1});
+  assert.deepEqual(sales(4,[9,8]).sales_average,{0:4,1:2});
+  assert.deepEqual(store.update(body(5)).sales_average,{0:6,1:4});
+  assert.deepEqual(store.update(body(12)).sales_average,{});
+});
+
 const shop = 'a'.repeat(24);
+test('morning patrol is per shop, idempotent, acknowledged only by its own day and cancellable', t => {
+  const {store,dir}=fixture(t);
+  const setup={action:'morning_patrol',text:'Milk'};
+  const routine=store.query(shop,setup).routine;
+  assert.equal(routine.query,'Milk');
+  assert.equal(store.update({...body(4),state:{shop_assistant:{routine_id:'old',last_patrol_day:4}}}).routine.last_day,-1);
+  const state={shop_assistant:{routine_id:routine.id,last_patrol_day:4}};
+  assert.equal(store.update({...body(5),state}).routine.last_day,-1);
+  assert.equal(store.update({...body(4),state}).routine.last_day,4);
+  assert.equal(new ShopMemory(dir).query(shop,setup).routine.last_day,4);
+  assert.equal(store.query('b'.repeat(24),{action:'read'}).routine,null);
+  assert.throws(()=>store.query(shop,{action:'morning_patrol',text:'X'.repeat(81)}));
+  assert.equal(store.query(shop,{action:'cancel_patrol'}).routine,null);
+  assert.equal(store.update({...body(4),state}).routine,null);
+});
 const body = (day, observations = []) => ({ shop_id: shop, game_day: day, observations });
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-memory-'));
@@ -96,7 +156,11 @@ test('bound session sees the active store, accepted chats only, and scoped memor
   fs.writeFileSync(path.join(dir,'config.json'), JSON.stringify({ port: 0, sessionId: 'one' }));
   const tools = new Map(), contexts = [], turns = [];
   let available = false;
-  const agent = { session: { id: 'session-one' }, followup: async msg => turns.push(msg),
+  const deliveredBoards = [];
+  const agent = { session: { id: 'session-one' }, followup: async msg => {
+    deliveredBoards.push(contexts.at(-1).text());
+    turns.push(msg);
+  },
     ctx: { systemPrompt: { context: c => { contexts.push(c); return () => {}; } } } };
   const { apply } = await import('../src/index.js?shop-memory');
   const dispose = await apply({
@@ -121,6 +185,17 @@ test('bound session sees the active store, accepted chats only, and scoped memor
   const tool = tools.get('supermarket_memory');
   const invoke = (action,text) => tool.execute({ action, text }, { agent });
   assert.equal((await tool.execute({ action: 'read' }, { agent: { session: { id: 'other' } } })).ok,false);
+  assert.equal((await invoke('enable_habit','morning_tidy')).ok,true);
+  const prefs=await post('state',body(1));
+  assert.ok(prefs.habits.morning_tidy.id);
+  assert.equal((await invoke('disable_habit','morning_tidy')).ok,true);
+  assert.equal((await post('state',body(1))).habits.morning_tidy,undefined);
+  assert.equal((await invoke('morning_patrol','牛奶')).ok,true);
+  const active = (await post('state',body(1))).routine;
+  assert.equal(active.query,'牛奶');
+  assert.equal((await post('state',{...body(1),state:{shop_assistant:{routine_id:active.id,last_patrol_day:1}}})).routine.last_day,1);
+  assert.equal((await invoke('cancel_patrol')).ok,true);
+  assert.equal((await post('state',body(1))).routine,null);
   assert.equal((await invoke('remember','貨架')).ok,true);
   assert.deepEqual(JSON.parse((await invoke('read')).text).facts,['貨架']);
   assert.equal((await invoke('forget','貨架')).ok,true);
@@ -141,6 +216,11 @@ test('bound session sees the active store, accepted chats only, and scoped memor
   assert.equal(turns.length,count);
   assert.equal(JSON.parse((await invoke('read')).text).affinity,16);
   assert.equal(JSON.parse((await invoke('read')).text).conversations,1);
+  await post('state',{...visit,state:{work_plan:'previous-shop-only'}});
+  assert.match(contexts[0].text(),/previous-shop-only/);
+  await post('chat',{...chat,shop_id:'b'.repeat(24),chat_id:'first-b',text:'冰沙該放哪？'});
+  assert.doesNotMatch(deliveredBoards.at(-1), /previous-shop-only|"affinity":16/);
+  assert.match(deliveredBoards.at(-1),/#M29 冰沙/);
   await tools.get('supermarket_bind_session').execute({}, { agent: { session:{ id:'two' } } });
   assert.equal(contexts[0].text(),'');
   assert.equal((await invoke('read')).ok,false);

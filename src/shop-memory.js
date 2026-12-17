@@ -37,11 +37,32 @@ function visitsFor(record, day) {
   return { day, actions: actions(day), yesterday: previous.includes('promise') && previous.includes('highfive') };
 }
 
+const habitKeys = ['morning_tidy', 'shift_alerts', 'closing_report'];
+function profiles(record) {
+  const counts = new Map();
+  for (const row of record.recent.slice(-7)) {
+    for (const [id, n] of Object.entries(row.pickups ?? {}))
+      counts.set(id, (counts.get(id) ?? 0) + integer(n, 10000));
+  }
+  return [...counts].filter(([, n]) => n >= 2).sort((a,b) => b[1]-a[1])
+    .slice(0,3).map(([id,n]) => ({ product: Number(id), boxes:n }));
+}
+
+export function salesAverage(history, day) {
+  const days = (history ?? []).filter(d => d.day < day && d.day >= day-7).slice(-3);
+  const totals = {};
+  for (const row of days) for (const [id, n] of Object.entries(row.units))
+    totals[id] = (totals[id] ?? 0) + integer(n,1000000);
+  for (const id of Object.keys(totals)) totals[id] = Math.ceil(totals[id] / days.length);
+  return totals;
+}
+
 function summary(record) {
   const r = record.relationship;
   const stage = thresholds.filter(t => t <= r.affinity).length - 1;
   return { affinity: r.affinity, stage: stages[stage], days_together: r.days, conversations: r.chats,
-    gained_today: r.gained, last_played: r.lastPlayed, visits: visitsFor(record, r.lastDay), recent_days: record.recent.slice(-3) };
+    habits: record.habits ?? {}, frequent: profiles(record),
+    routine: record.routine ?? null, gained_today: r.gained, last_played: r.lastPlayed, visits: visitsFor(record, r.lastDay), recent_days: record.recent.slice(-3) };
 }
 
 function gain(r, points) {
@@ -69,7 +90,8 @@ function observe(record, day, now) {
 function applyEvent(record, event, now) {
   if (!validId(event?.id) || !validDay(event.day) || record.seen.includes(event.id)) return;
   const visit = visitActions.includes(event.kind);
-  if (!visit && !['greeting', 'task', 'company', 'chat'].includes(event.kind)) return;
+  if (!visit && !['greeting', 'task', 'company', 'chat', 'pickup'].includes(event.kind)) return;
+  if (event.kind === 'pickup' && (!Number.isInteger(event.product) || event.product<0 || event.product>99999)) return;
   if (visit && (!roles.includes(event.role) || !Number.isInteger(event.minute) || event.minute < 0 || event.minute >= 1440 ||
       typeof event.closed !== 'boolean' || event.closed !== (event.minute >= 1350) ||
       (event.kind === 'promise' && event.closed) || (event.kind === 'highfive' && !event.closed))) return;
@@ -93,6 +115,12 @@ function applyEvent(record, event, now) {
       break;
     case 'task': row.tasks++; gain(r, 4); break;
     case 'company': row.walks++; gain(r, 1); break;
+    case 'pickup': {
+      const tally = row.pickups ??= {};
+      if (tally[event.product] || Object.keys(tally).length < 128)
+        tally[event.product] = integer(tally[event.product], 9999)+1;
+      break;
+    }
     case 'chat':
       row.chats++; r.chats++;
       gain(r, r.chatted ? 2 : 10); r.chatted = true;
@@ -139,7 +167,7 @@ export class ShopMemory {
     atomicJson(file, data);
     if (JSON.stringify(this.read(id)) !== JSON.stringify(data)) throw new Error('Migration verification failed');
   }
-  update({ shop_id: id, game_day: day, observations = [] }, chatId, now = Date.now()) {
+  update({ shop_id: id, game_day: day, observations = [], state }, chatId, now = Date.now()) {
     if (!validShop(id) || !validDay(day)) return null;
     const data = this.read(id);
     const before = JSON.stringify(data);
@@ -148,16 +176,52 @@ export class ShopMemory {
         if (event?.kind !== 'chat' && event?.day <= day) applyEvent(data, event, now);
       }
     }
+    const ack = state?.shop_assistant;
+    if (data.routine && ack?.routine_id === data.routine.id && ack.last_patrol_day === day &&
+        day > data.routine.last_day) data.routine.last_day = day;
+    if (ack && day >= data.relationship.lastDay) {
+      for (const key of habitKeys) {
+        const h=data.habits?.[key], receipt=ack.habit_receipts?.[key];
+        if (h && receipt?.id===h.id && receipt.day===day && day>h.last_day) h.last_day=day;
+      }
+      // End-of-day totals are snapshots, never increments. Keep them outside chat context.
+      if (state.game_day===day && state.hour>=22.5 && !state.store_open && Array.isArray(ack.sales) &&
+          ack.sales.length>0 && ack.sales.length<=4096 && ack.sales.every(n=>Number.isSafeInteger(n) && n>=0 && n<=1000000)) {
+        const units=Object.fromEntries(ack.sales.map((n,id)=>[id,n]).filter(([,n])=>n>0));
+        const history=data.sales ??= [];
+        if (!history.some(x=>x.day===day)) { history.push({day,units});data.sales=history.slice(-4); }
+      }
+    }
     observe(data, day, now);
     if (validId(chatId)) applyEvent(data, { id: chatId, day, kind: 'chat' }, now);
     if (before !== JSON.stringify(data)) atomicJson(this.file(id), data);
-    return summary(data);
+    return { ...summary(data), sales_average: salesAverage(data.sales,day) };
   }
   query(id, args) {
     const data = this.read(id);
     const text = typeof args?.text === 'string' ? args.text.trim() : '';
     switch (args?.action) {
       case 'read': break;
+      case 'morning_patrol':
+        if (text.length > 80 || /[\u0000-\u001F]/.test(text)) throw new Error('請提供最多 80 字的商品名稱或編號。');
+        if (data.routine?.query !== text) {
+          data.routine = { id: randomUUID(), query: text, last_day: -1 };
+          atomicJson(this.file(id), data);
+        }
+        break;
+      case 'enable_habit':
+      case 'disable_habit': {
+        if (!habitKeys.includes(text)) throw new Error('未知的每日安排。');
+        const habits=data.habits ??= {};
+        if (args.action==='enable_habit') habits[text] ??= {id:randomUUID(),last_day:-1};
+        else delete habits[text];
+        atomicJson(this.file(id), data);
+        break;
+      }
+      case 'cancel_patrol':
+        delete data.routine;
+        atomicJson(this.file(id), data);
+        break;
       case 'history': {
         const offset = integer(args.offset, data.history.length);
         const end = data.history.length - offset;

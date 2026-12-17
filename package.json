@@ -1,6 +1,6 @@
 {
   "name": "dsh-supermarket-bridge",
-  "version": "0.3.1",
+  "version": "0.6.0",
   "description": "Connects the Better Supermarket Together companion to a DeepSeek Harness persona: game chat, events, live state, mood and game tools over a loopback HTTP bridge.",
   "type": "module",
   "main": "src/index.js",

@@ -2,7 +2,7 @@
 // No harness APIs here, so it can be tested with plain Node.
 //
 //   mod → bridge   POST /hello /chat /event /state /tool-result   (JSON, x-bridge-token)
-//   bridge → mod   GET  /poll?after=<seq>                          (long poll, ≤25 s)
+//   bridge → mod   GET  /poll?live=1 then /poll?after=<seq>        (long poll, ≤25 s)
 //
 // Only 127.0.0.1 is bound, every request needs the shared token, and any request carrying an
 // Origin header is refused so a web page in a browser cannot drive the game or the companion.
@@ -27,6 +27,7 @@ export class BridgeServer {
     this.log = log;
     this.pollMs = pollMs;
     this.seq = 0;
+    this.stream = randomUUID();
     this.queue = [];
     this.waiters = new Set();
     this.pending = new Map();
@@ -110,7 +111,14 @@ export class BridgeServer {
 
   async poll(url, req, res) {
     this.lastPoll = this.now();
+    // A new game starts at the tail. Do not consume the queue: an existing
+    // connection may still be retrying an interrupted request from its own cursor.
+    if (url.searchParams.get('live') === '1') {
+      return send(res, 200, { ok: true, stream: this.stream, next: this.seq, events: [] });
+    }
     let after = Number(url.searchParams.get('after') ?? 0);
+    const stream = url.searchParams.get('stream');
+    if (stream && stream !== this.stream) after = 0;
     if (!Number.isFinite(after) || after < 0 || after > this.seq) after = 0; // a restarted bridge starts a new sequence
     const ready = () => this.queue.filter((event) => event.seq > after);
     if (ready().length === 0) {
@@ -123,7 +131,9 @@ export class BridgeServer {
     }
     this.lastPoll = this.now();
     if (res.writableEnded || res.destroyed) return;
-    send(res, 200, { ok: true, next: this.seq, events: ready() });
+    // Do not dispatch a completed or expired job again after a network interruption.
+    const events = ready().filter((event) => event.type !== 'tool' || this.pending.has(event.id));
+    send(res, 200, { ok: true, stream: this.stream, next: this.seq, events });
   }
 
   toolResult(body) {
