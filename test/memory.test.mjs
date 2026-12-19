@@ -220,7 +220,7 @@ test('bound session sees the active store, accepted chats only, and scoped memor
   assert.match(contexts[0].text(),/previous-shop-only/);
   await post('chat',{...chat,shop_id:'b'.repeat(24),chat_id:'first-b',text:'冰沙該放哪？'});
   assert.doesNotMatch(deliveredBoards.at(-1), /previous-shop-only|"affinity":16/);
-  assert.match(deliveredBoards.at(-1),/#M29 冰沙/);
+  assert.match(deliveredBoards.at(-1),/#M29 綜合果汁/);
   await tools.get('supermarket_bind_session').execute({}, { agent: { session:{ id:'two' } } });
   assert.equal(contexts[0].text(),'');
   assert.equal((await invoke('read')).ok,false);

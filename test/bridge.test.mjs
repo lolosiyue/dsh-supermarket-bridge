@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { traditional } from '../src/traditional.js';
 import { brief, guideFor, frequentNames } from '../src/handbook.js';
 import { areas, storage, products } from '../src/market-guide.js';
 import assert from 'node:assert/strict';
@@ -166,16 +167,16 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
     assert.match(followups[0].content[0].text, /超市遊戲聊天框，誠）幫我補牛奶/);
     assert.equal(contexts.length, 1, 'live board attached once');
     assert.equal(contexts[0].interpolate, false);
-    assert.match(contexts[0].text(), /#48 乳磚/);
+    assert.match(contexts[0].text(), /#48 鋁箔包牛奶/);
     assert.doesNotMatch(followups[0].content[0].text, /C06|規劃師/);
     assert.doesNotMatch(contexts[0].text(), /#M29 /);
     listeners['session/event']({id:'other'}, {type:'user/message',data:{content:'可樂'}});
-    assert.doesNotMatch(contexts[0].text(), /#54 可樂包/);
+    assert.doesNotMatch(contexts[0].text(), /#54 可樂6入組/);
     listeners['session/event']({id:'s1'}, {type:'user/message',data:{content:[{type:'text',text:'如何解鎖配方？'}]}});
     assert.match(contexts[0].text(), /research.*送一件/);
-    assert.doesNotMatch(contexts[0].text(), /#48 乳磚/);
+    assert.doesNotMatch(contexts[0].text(), /#48 鋁箔包牛奶/);
     listeners['session/event']({id:'s1'}, {type:'user/message',data:{source:{kind:'schedule'},content:'幫我拿一箱牛奶'}});
-    assert.doesNotMatch(contexts[0].text(), /#48 乳磚/);
+    assert.doesNotMatch(contexts[0].text(), /#48 鋁箔包牛奶/);
 
     assert.equal((await req('/event', { text: '店打烊了' })).json.ok, true);
     assert.equal(followups[1].source.kind, 'supermarket-event', 'game events are not human messages');
@@ -197,7 +198,7 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
 
     // Replies: last assistant text of a completed turn in the bound session only; SKIP is swallowed.
     const on = listeners['session/event'];
-    on({ id: 'session-s1' }, { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '[happy] 好啊' }] } } });
+    on({ id: 'session-s1' }, { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '[happy] 绿茶饮料已经补好了。' }] } } });
     on({ id: 'session-s1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
     on({ id: 'session-s1' }, { type: 'assistant/message', data: { turn: 2, message: 'SKIP' } });
     on({ id: 'session-s1' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
@@ -206,7 +207,7 @@ test('plugin: binding, chat delivery, live board, replies, tools and permissions
     on({ id: 'session-s1' }, { type: 'assistant/message', data: { turn: 3, message: 'cut' } });
     on({ id: 'session-s1' }, { type: 'turn/end', data: { turn: 3, reason: { kind: 'interrupted' } } });
     const polled = await req('/poll?after=0', undefined, 'GET');
-    assert.deepEqual(polled.json.events.filter((e) => e.type === 'reply').map((e) => e.text), ['[happy] 好啊']);
+    assert.deepEqual(polled.json.events.filter((e) => e.type === 'reply').map((e) => e.text), ['[happy] 綠茶飲料已經補好了。']);
 
     // Tool forwarding: bound session only, result comes back from the game.
     const outside = await tools.get('supermarket_inspect_shop').execute({}, { agent: { session: { id: 'other' } } });
@@ -251,18 +252,18 @@ test('handbook gives compact, topic-specific help without calling a game or repe
   assert.match(guideFor('每天巡店'), /morning_patrol/);
   assert.match(guideFor('我們一起幾天了'), /days_together/);
   assert.match(guideFor('F 區有什麼'), /F區 水與飲品（27款）/);
-  assert.match(guideFor('這是私人文字，我要拿一箱牛奶'), /#48 乳磚/);
+  assert.match(guideFor('這是私人文字，我要拿一箱牛奶'), /#48 鋁箔包牛奶/);
   assert.doesNotMatch(guideFor('這是私人文字，我要拿一箱牛奶'), /私人文字/);
-  assert.equal(frequentNames([{product:1},{product:48}]),'#1 瓶装水、#48 乳磚');
-  assert.match(guideFor('我想要可樂'), /#54 可樂包[\s\S]*#58 可樂瓶/);
+  assert.equal(frequentNames([{product:1},{product:48}]),'#1 瓶裝水、#48 鋁箔包牛奶');
+  assert.match(guideFor('我想要可樂'), /#54 可樂6入組[\s\S]*#58 可樂瓶/);
   assert.doesNotMatch(guideFor('幫我拿一箱可樂瓶'), /#54 /);
   assert.match(guideFor('衛生紙'), /#75 [\s\S]*#80 /);
   assert.match(guideFor('綠茶飲料'), /#230 /);
   assert.doesNotMatch(guideFor('綠茶飲料'), /#140 /);
   assert.match(guideFor('瓶裝水放在哪裡'), /F-01.1 倉C01.1 備料I01.3/);
-  assert.match(guideFor('water bottle'), /#1 瓶装水/);
-  assert.match(guideFor('C01.1'), /#1 瓶装水/);
-  assert.match(guideFor('F製-01.1'), /#M29 冰沙/);
+  assert.match(guideFor('water bottle'), /#1 瓶裝水/);
+  assert.match(guideFor('C01.1'), /#1 瓶裝水/);
+  assert.match(guideFor('F製-01.1'), /#M29 綜合果汁/);
   assert.match(guideFor('M01'), /D04 自製有標籤/);
   assert.match(guideFor('生產袋 A'), /#333 .*不上架 倉I05.1/);
   assert.ok(guideFor('C01 E03 F區 倉庫 網購 排班 研究 值班 取貨 報告').length<=1180);
@@ -287,4 +288,13 @@ test('all planned products, departments, proposed warehouse locations and slots 
       assert.ok(guideFor(addr).includes('#'+key+' '+zh+' '),addr);
     }
   }
+});
+
+test('Traditional output and lookup preserve a player name, IDs and tool syntax', () => {
+  assert.equal(traditional('[happy] 小苏，货架整理好了，仓库里还有瓶装水。F7 #1','小苏'),
+    '[happy] 小苏，貨架整理好了，倉庫裡還有瓶裝水。F7 #1');
+  assert.equal(traditional('准备补货，面粉、面包、饼干和自制饮料。'),'準備補貨，麵粉、麵包、餅乾和自製飲料。');
+  assert.equal(traditional('同事已經在整理貨架，請等她回來。'),'同事已經在整理貨架，請等她回來。');
+  assert.match(guideFor('瓶装水'),/#1 瓶裝水/);
+  assert.match(guideFor('怎么整理混架和货架'),/架體不動/);
 });

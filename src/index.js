@@ -10,6 +10,7 @@
 //   supermarket_* tools → forwarded to the game, allowed without prompts only in the bound session
 
 import fs from 'node:fs';
+import { traditional } from './traditional.js';
 import { brief, guideFor, frequentNames } from './handbook.js';
 import { ShopMemory, validShop, atomicJson } from './shop-memory.js';
 import os from 'node:os';
@@ -66,7 +67,7 @@ async function start(ctx) {
   let state = null, stateAt = 0, messageAt = 0, toolSignature = '';
   let gameTools = [];
   const reading = new Map();
-  let reference = '', referenceAt = 0;
+  let reference = '', referenceAt = 0, playerName = '';
   function beginQuestion(text) {
     reading.clear();
     reference = guideFor(text);
@@ -82,6 +83,7 @@ async function start(ctx) {
     if (!validShop(id) || id === shop) return;
     clearTurn();
     shop = id;
+    playerName = '';
     state = relationship = null;
     stateAt = shopAt = 0;
   }
@@ -107,7 +109,10 @@ async function start(ctx) {
       chat: async (body) => {
         const session = bound();
         const at = Date.now();
-        if (session && body?.text) enterShop(body?.shop_id);
+        if (session && body?.text) {
+          enterShop(body?.shop_id);
+          playerName=String(body.player??'').trim().slice(0,40);
+        }
         const result = await deliver(chatText(body), { kind: 'user' }, body?.text);
         if (!result.ok || !validShop(body?.shop_id) || session !== bound()) return result;
         // Persistence failure must not cause a second delivery to the agent.
@@ -145,7 +150,7 @@ async function start(ctx) {
   });
   await server.start();
   log(`listening on 127.0.0.1:${server.port}`);
-  status({ phase: 'listening', handbook: 1, port: server.port, bound: !!settings.sessionId });
+  status({ phase: 'listening', handbook: 1, version: '0.6.1', port: server.port, bound: !!settings.sessionId });
   disposers.push(() => server.stop());
 
   function bound() { return sessionKey(settings.sessionId); }
@@ -235,7 +240,7 @@ async function start(ctx) {
     const mark = key + ':' + String(data.turn);
     if (data.reason?.kind !== 'completed' || !last || last.turn !== data.turn || delivered.has(mark)) return;
     delivered.add(mark); if (delivered.size > 500) delivered.clear();
-    if (!isSkip(last.text)) server.push({ type: 'reply', text: last.text.slice(0, 4000) });
+    if (!isSkip(last.text)) server.push({ type: 'reply', text: traditional(last.text.slice(0, 4000),playerName) });
   }));
 
   // Game tools run without approval prompts, but only inside the bound game session.
@@ -254,6 +259,7 @@ async function start(ctx) {
       const id = sessionIdOf(context);
       if (!id) return { ok: false, text: '拿不到目前對話的編號，沒有綁定。' };
       if (sessionKey(id) !== bound()) {
+        playerName = '';
         shop = relationship = state = null;
         stateAt = shopAt = messageAt = 0;
         clearTurn();
@@ -263,7 +269,7 @@ async function start(ctx) {
       }
       settings.sessionId = id;
       atomicJson(CONFIG, settings);
-      status({ phase: 'listening', handbook: 1, port: server.port, bound: true });
+      status({ phase: 'listening', handbook: 1, version: '0.6.1', port: server.port, bound: true });
       return { ok: true, text: '這個對話已設為超市遊戲的對話。' };
     })));
 
