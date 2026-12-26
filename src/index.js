@@ -10,6 +10,7 @@
 //   supermarket_* tools → forwarded to the game, allowed without prompts only in the bound session
 
 import fs from 'node:fs';
+import { Initiative } from './initiative.js';
 import { traditional } from './traditional.js';
 import { brief, guideFor, frequentNames } from './handbook.js';
 import { ShopMemory, validShop, atomicJson } from './shop-memory.js';
@@ -67,6 +68,7 @@ async function start(ctx) {
   let state = null, stateAt = 0, messageAt = 0, toolSignature = '';
   let gameTools = [];
   const reading = new Map();
+  const initiative = new Initiative();
   let reference = '', referenceAt = 0, playerName = '';
   function beginQuestion(text) {
     reading.clear();
@@ -82,6 +84,7 @@ async function start(ctx) {
   function enterShop(id) {
     if (!validShop(id) || id === shop) return;
     clearTurn();
+    if (shop) initiative.interrupt();
     shop = id;
     playerName = '';
     state = relationship = null;
@@ -107,6 +110,7 @@ async function start(ctx) {
     handlers: {
       hello: async (body) => { registerGameTools(Array.isArray(body?.tools) ? body.tools : []); return { ok: true, bound: !!settings.sessionId }; },
       chat: async (body) => {
+        initiative.interrupt();
         const session = bound();
         const at = Date.now();
         if (session && body?.text) {
@@ -123,6 +127,8 @@ async function start(ctx) {
         return result;
       },
       event: async (body) => {
+        if (initiative.restricted && !body?.visit) return { ok: false, reason: 'considering' };
+        initiative.interrupt();
         if (bound()) enterShop(body?.shop_id);
         if (body?.visit) {
           // Visits and the periodic state can arrive in either order. Record before the reply.
@@ -139,10 +145,24 @@ async function start(ctx) {
           delete state.shop_assistant.sales;
           delete state.shop_assistant.habit_receipts;
         }
+        if (!saved || body?.shop_id!==shop || body?.game_day!==state?.game_day) {
+          if (initiative.active) initiative.interrupt();
+        } else {
+          const pending=initiative.begin(state,shop,bound(),server.online);
+          if (pending) {
+            // Keep /state responsive. A slow model must never stall the shop or replay this turn.
+            const fail=()=>{
+              if (initiative.active===pending.active) initiative.active=null;
+              log('Independent decision unavailable. Local shift continues.');
+            };
+            void deliver(pending.text,{kind:'supermarket-event'},undefined,pending.active)
+              .then(result=>{ if (!result.ok) fail(); },fail);
+          }
+        }
         // Attach the live board once, so turns she starts herself also see the game.
         const key = bound();
         if (key && !attached.has(key)) void resolveBound().then(agent => agent && key === bound() && attach(agent)).catch(() => {});
-        return { ok: true, bound: !!settings.sessionId, memory_saved: saved, visits: saved ? relationship.visits : undefined, routine: saved ? relationship.routine : null,
+        return { ok: true, bound: !!settings.sessionId, initiative_version: 1, memory_saved: saved, visits: saved ? relationship.visits : undefined, routine: saved ? relationship.routine : null,
           habits: saved ? relationship.habits : {}, frequent: saved ? relationship.frequent : [],
           sales_average: saved ? relationship.sales_average : {} };
       },
@@ -150,17 +170,20 @@ async function start(ctx) {
   });
   await server.start();
   log(`listening on 127.0.0.1:${server.port}`);
-  status({ phase: 'listening', handbook: 1, version: '0.6.1', port: server.port, bound: !!settings.sessionId });
+  status({ phase: 'listening', handbook: 1, version: '0.7.0', port: server.port, bound: !!settings.sessionId });
   disposers.push(() => server.stop());
 
   function bound() { return sessionKey(settings.sessionId); }
 
-  async function deliver(text, source, question) {
+  async function deliver(text, source, question, decision) {
     if (!bound()) return { ok: false, reason: 'unbound' };
     if (!text) return { ok: false, reason: 'empty' };
     const session = bound();
     const agent = await resolveBound();
     if (!agent || session !== bound()) return { ok: false, reason: 'session-not-found' };
+    if (decision && (decision!==initiative.active || decision.cancelled || decision.shop!==shop ||
+        state?.initiative?.id!==decision.id || Date.now()-stateAt>LIVE_WINDOW_MS || !server.online))
+      return { ok: false, reason: 'obsolete' };
     // Chat and event turns can arrive before the first state snapshot.
     messageAt = Date.now();
     beginQuestion(question);
@@ -222,6 +245,7 @@ async function start(ctx) {
       // Direct Harness turns also benefit. Exclude schedules and injected events.
       const source = data.source?.kind ?? data.source ?? data.message?.source?.kind;
       if (source === 'runtime-context') return;
+      initiative.source(textOf(data.message ?? data),source);
       if (source && source !== 'user') { clearTurn(); return; }
       const body = textOf(data.message ?? data);
       if (!body) clearTurn();
@@ -238,13 +262,23 @@ async function start(ctx) {
     clearTurn();
     const last = turns.get(key); turns.delete(key);
     const mark = key + ':' + String(data.turn);
-    if (data.reason?.kind !== 'completed' || !last || last.turn !== data.turn || delivered.has(mark)) return;
+    if (delivered.has(mark)) return;
+    const completed=data.reason?.kind==='completed' && last && last.turn===data.turn;
+    const decision=initiative.end(completed ? last.text : '',state,shop,key,stateAt,server.online);
+    if (!completed) return;
     delivered.add(mark); if (delivered.size > 500) delivered.clear();
+    if (decision!==undefined) {
+      if (decision) server.push({...decision,text:traditional(decision.text,playerName)});
+      return;
+    }
     if (!isSkip(last.text)) server.push({ type: 'reply', text: traditional(last.text.slice(0, 4000),playerName) });
   }));
 
   // Game tools run without approval prompts, but only inside the bound game session.
   disposers.push(ctx.on('tools/pre-execute', async (exec, next) => {
+    const target=sessionKey(sessionIdOf(exec));
+    if (initiative.restricted && target && target===bound())
+      return { kind: 'deny', reason: '自主值班只可回傳工作偏好與一句話。' };
     if (!String(exec?.name ?? '').startsWith(PREFIX)) return next();
     if (exec.name === BIND_TOOL) return { kind: 'allow' };
     const key = sessionKey(exec.agent?.session?.header?.id ?? exec.agent?.session?.id);
@@ -258,7 +292,10 @@ async function start(ctx) {
     async (_args, context) => {
       const id = sessionIdOf(context);
       if (!id) return { ok: false, text: '拿不到目前對話的編號，沒有綁定。' };
+      if (initiative.restricted && sessionKey(id)===bound()) return { ok:false, text:'自主值班不可重新綁定。' };
       if (sessionKey(id) !== bound()) {
+        initiative.interrupt();
+        initiative.active=null; initiative.running=initiative.inTurn=false;
         playerName = '';
         shop = relationship = state = null;
         stateAt = shopAt = messageAt = 0;
@@ -269,7 +306,7 @@ async function start(ctx) {
       }
       settings.sessionId = id;
       atomicJson(CONFIG, settings);
-      status({ phase: 'listening', handbook: 1, version: '0.6.1', port: server.port, bound: true });
+      status({ phase: 'listening', handbook: 1, version: '0.7.0', port: server.port, bound: true });
       return { ok: true, text: '這個對話已設為超市遊戲的對話。' };
     })));
 
@@ -281,6 +318,7 @@ async function start(ctx) {
     } },
     async (args, context) => {
       if (!bound() || sessionKey(sessionIdOf(context)) !== bound()) return { ok: false, text: '僅限已綁定的超市對話。' };
+      if (initiative.restricted) return { ok:false, text:'自主值班不使用記憶工具。' };
       if (!shop || Date.now() - shopAt > STATE_FRESH_MS) return { ok: false, text: '請先載入商店並連接遊戲。' };
       try { return { ok: true, text: JSON.stringify(memory.query(shop, args)) }; }
       catch (error) { return { ok: false, text: error.message }; }
@@ -297,6 +335,7 @@ async function start(ctx) {
       item.parameters && typeof item.parameters === 'object' ? item.parameters : { type: 'object', properties: {} },
       async (args, context) => {
         if (!bound() || sessionKey(sessionIdOf(context)) !== bound()) return { ok: false, text: '只能在超市遊戲的對話裡用。' };
+        if (initiative.restricted) return { ok:false, text:'自主值班不呼叫遊戲工具。' };
         // Share concurrent identical lookups only. A completed lookup is never a stock cache.
         const read = READS.has(item.name);
         if (!read) reading.clear();
@@ -330,6 +369,7 @@ async function start(ctx) {
   disposers.push(() => clearInterval(moodTimer));
 
   return async () => {
+    initiative.interrupt();
     for (const dispose of disposers.reverse()) { try { await dispose?.(); } catch { /* ignore */ } }
     for (const [, entry] of attached) { try { entry.off?.(); } catch { /* ignore */ } }
     attached.clear();

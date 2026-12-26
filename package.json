@@ -1,6 +1,6 @@
 {
   "name": "dsh-supermarket-bridge",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Connects the Better Supermarket Together companion to a DeepSeek Harness persona: game chat, events, live state, mood and game tools over a loopback HTTP bridge.",
   "type": "module",
   "main": "src/index.js",
@@ -9,5 +9,5 @@
   "repository": { "type": "git", "url": "git+https://github.com/lolosiyue/dsh-supermarket-bridge.git" },
   "keywords": ["dsh", "dsh-plugin", "supermarket-together"],
   "engines": { "node": ">=20" },
-  "scripts": { "test": "node --test test/bridge.test.mjs test/memory.test.mjs" }
+  "scripts": { "test": "node --test test/bridge.test.mjs test/memory.test.mjs test/initiative.test.mjs" }
 }

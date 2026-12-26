@@ -8,6 +8,14 @@ MOD 內建本機 HTTP 用戶端。本插件在同一台電腦提供 HTTP 服務�
 遊戲模組（BepInEx） ⇄ 127.0.0.1:18791（HTTP 長輪詢＋金鑰） ⇄ dsh-supermarket-bridge ⇄ 她在 DSH 的「超市」對話
 ```
 
+## 0.7.0 自主思考
+
+搭配 MOD 1.23.0。完整退出並重新開啟 Harness 一次，保留 config.json 和原綁定。每家店先在 F7 按「連接 Harness」，閱讀分享及費用提示後按「確認連線」。1.23.0 起連線及「自主思考」預設關閉，啟用自主思考還需要「店長協作」「自主調度」和「主動幫忙」。未綁定、遊戲離線、使用舊 MOD 或關閉功能時不會新增自主回合。
+
+遊戲在狀態快照提供即時店況和允許的工作重點。插件透過已綁定對話的 supermarket-event 喚起模型，不當作玩家說話。每小時最多 6 輪新增模型決策，消耗該對話的模型額度。店況平穩至少間隔 10 分鐘，有變化至少 3 分鐘。T 訊息和原有事件另計。
+
+模型可選下一項工作優先順序、優先補哪款有備貨的商品、適時靠近店長或沿用本機判斷，並自行選擇說一句繁體中文或安靜工作。此類回合不開放工具。插件核對回合標記、對話、商店、遊戲日與連線新鮮度，MOD 再核對候選和現場條件。工作重點最長 90 秒，主動說話只給房主看。F7 關閉貼心提醒可以讓她安靜工作。工具與普通聊天沿用原設定。
+
 ## 0.6.1 繁體顯示
 
 商品表沿用 MOD 繁中名稱，保留舊品名及英文查詢。傳回遊戲的同伴回覆會在本機轉換常用簡體字和超市用詞。保留玩家原話、記憶、指令及 Harness 內的原始回覆。字形有多種解讀時，少數用字仍可能需要按語境調整。字表取自 OpenCC，經篩選及調整，見 LICENSE-OpenCC.txt。
@@ -48,7 +56,7 @@ MOD 內建本機 HTTP 用戶端。本插件在同一台電腦提供 HTTP 服務�
 
 好感沿用新同事、熟悉的同事、朋友、好朋友及很親近五階，門檻依序為 0、100、300、600、850。新遊戲日 +5，當日首次聊天 +10，之後每次 +2，兩分鐘內回應迎接 +5，完成指定工作 +4，完成陪伴散步 +1。每天上限 60，總分上限 1000。讀取較早的遊戲日會保留進度，回到原進度後繼續計分。重送已確認事件不會重複加分。
 
-資料按商店保存在 %USERPROFILE%/.dsh/plugin-data/dsh-supermarket-bridge/shops/。新對話、人格、日記由 dsh-agent-soul 管理。插件只在該超市對話提供相處摘要，保留 Soul 的全域關係設定。遊戲本機只管理員工、休息位置與行為設定。多人房預設會顯示 Harness 回覆，請留意私人內容。
+資料按商店保存在 %USERPROFILE%/.dsh/plugin-data/dsh-supermarket-bridge/shops/。新對話、人格、日記由 dsh-agent-soul 管理。插件只在該超市對話提供相處摘要，保留 Soul 的全域關係設定。遊戲本機只管理員工、休息位置與行為設定。多人房的 T 訊息仍會公開顯示。新安裝的同伴回覆預設只給房主，升級保留原有設定。
 
 舊版升級時先退出遊戲。在插件倉庫的根目錄執行下列命令，路徑換成實際位置。執行前須已安裝 Node.js。若檔案已搬移，重跑會跳過該商店。
 
@@ -85,13 +93,13 @@ node src/migrate-shop.js "D:/SteamLibrary/steamapps/common/Supermarket Together/
 
 需要 DeepSeek Harness 桌面版。插件只用 Node 內建模組。測試和搬移工具需要 Node.js 20 或更新版本。
 
-可直接使用完整安裝包中的 harness-bridge 資料夾，或單獨下載本倉庫。以下範例把它放在 D 槽。
+請解壓獨立的 dsh-supermarket-bridge-0.7.0.zip，或下載本倉庫。請勿放入遊戲的 BepInEx 資料夾。以下範例把它放在 D 槽。
 
 ~~~powershell
 git clone https://github.com/lolosiyue/dsh-supermarket-bridge.git D:/Mods/dsh-supermarket-bridge
 ~~~
 
-建議為超市建立專用對話。多人房間預設會顯示這個對話的回覆。需要保留隱私時，請在遊戲端設定 GameChatBroadcast = false。
+建議為超市建立專用對話。多人房間若沿用廣播設定，其他人也會看到這個對話的回覆。需要保留隱私時，請在遊戲端設定 GameChatBroadcast = false。
 
 1. **掛進 DSH**：在 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml` 最後加上（路徑換成你這份 repo 的位置，空格寫成 `%20`）：
 
@@ -115,7 +123,7 @@ git clone https://github.com/lolosiyue/dsh-supermarket-bridge.git D:/Mods/dsh-su
 
    `HarnessUrl` 預設 `http://127.0.0.1:18791`；`HarnessTokenFile` 留空會讀 `%USERPROFILE%\.dsh\plugin-data\dsh-supermarket-bridge\token`（插件第一次啟動時自動產生）。
 
-4. 進遊戲，按 T 輸入「你好」並送出。F7 面板狀態列會顯示「DSH：已連線」。
+4. 以房主進遊戲，在 F7 連接 Harness 並確認後，按 T 輸入「你好」並送出。F7 面板狀態列會顯示「DSH：已連線」。
 
 ## 設定與檔案
 
